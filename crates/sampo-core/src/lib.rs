@@ -26,6 +26,7 @@ pub use changeset::{
 };
 pub use config::{
     AurPackage, AutomaticEntries, BumpDependents, Config, HomebrewTap, PackageSelection, S3Bucket,
+    Versioning,
 };
 pub use distribute::{DistributeOutput, check_distribute_config, run_distribute};
 pub use enrichment::{
