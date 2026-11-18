@@ -830,6 +830,16 @@ pub fn has_workspace_version_inheritance(manifest_content: &str) -> Result<bool>
     Ok(has_workspace_flag(version_item))
 }
 
+pub(crate) fn workspace_version_inheritors(members: &[PackageInfo]) -> Result<Vec<&PackageInfo>> {
+    let mut inheritors = Vec::new();
+    for pkg in members.iter().filter(|pkg| pkg.kind == PackageKind::Cargo) {
+        if has_workspace_version_inheritance(&fs::read_to_string(pkg.path.join(CARGO_MANIFEST))?)? {
+            inheritors.push(pkg);
+        }
+    }
+    Ok(inheritors)
+}
+
 /// Fail before any manifest is written when the plan gives crates that inherit
 /// `workspace.package.version` different versions.
 pub(super) fn validate_release_plan(

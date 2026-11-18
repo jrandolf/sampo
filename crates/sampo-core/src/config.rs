@@ -289,7 +289,7 @@ impl Config {
                 "packages.calver_year_month requires packages.versioning = \"calver\"".into(),
             )),
             Some(value) => Some(parse_calver_year_month(value).ok_or_else(|| SampoError::Config(
-                "packages.calver_year_month must be \"YYYY.M\" with a four-digit year and a month from 1 to 12 without a leading zero".into(),
+                "Invalid packages.calver_year_month. Use YYYY.M, for example 2026.7. The year must be 1000-9999 and the month 1-12, with no leading zero.".into(),
             ))?),
             None => None,
         };

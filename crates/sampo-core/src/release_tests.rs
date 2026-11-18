@@ -303,8 +303,9 @@ mod tests {
         }
     }
 
-    const CALVER: &str = "[packages]\nversioning = \"calver\"\n";
-    const FIXED_CALVER: &str = "[packages]\nversioning = \"calver\"\nfixed = [[\"a\", \"b\"]]\n";
+    const CALVER_CONFIG: &str = "[packages]\nversioning = \"calver\"\n";
+    const CALVER_FIXED_GROUP_CONFIG: &str =
+        "[packages]\nversioning = \"calver\"\nfixed = [[\"a\", \"b\"]]\n";
     const MARCH_31: &str = "2026-03-31T23:59:59Z";
 
     #[test]
@@ -312,7 +313,7 @@ mod tests {
         let mut ws = TestWorkspace::new();
         ws.add_crate("a", "2026.3.7")
             .add_crate("b", "2026.3.7")
-            .set_config(CALVER)
+            .set_config(CALVER_CONFIG)
             .add_changeset(&["a"], Bump::Major, "Removed the old API")
             .add_changeset(&["b"], Bump::Patch, "Fixed the display");
         ws.release_on(MARCH_31).unwrap();
@@ -323,12 +324,12 @@ mod tests {
     }
 
     #[test]
-    fn calver_fixed_group_shares_the_highest_version() {
+    fn calver_fixed_group_advances_from_its_highest_version() {
         let mut ws = TestWorkspace::new();
-        ws.add_crate("a", "2026.3.7")
-            .add_crate("b", "0.0.0")
-            .set_config(FIXED_CALVER)
-            .add_changeset(&["b"], Bump::Patch, "Added b");
+        ws.add_crate("a", "0.0.0")
+            .add_crate("b", "2026.3.7")
+            .set_config(CALVER_FIXED_GROUP_CONFIG)
+            .add_changeset(&["a"], Bump::Patch, "Added a");
         ws.release_on(MARCH_31).unwrap();
         ws.assert_crate_version("a", "2026.3.8");
         ws.assert_crate_version("b", "2026.3.8");
@@ -340,27 +341,75 @@ mod tests {
         ws.add_crate("a", "2026.3.7")
             .add_crate("b", "1.4.2")
             .add_dependency("b", "a", "=2026.3.7")
-            .set_config(CALVER)
+            .set_config(CALVER_CONFIG)
             .add_changeset(&["a"], Bump::Minor, "Added an API");
         ws.release_on(MARCH_31).unwrap();
         ws.assert_crate_version("a", "2026.3.8");
         ws.assert_crate_version("b", "2026.3.0");
         ws.assert_dependency_version("b", "a", "=2026.3.8");
+        ws.assert_changelog_contains(
+            "b",
+            "### Patch changes\n\n- Updated dependencies: a@2026.3.8",
+        );
+    }
+
+    #[test]
+    fn calver_exact_pins_use_the_release_from_the_same_ecosystem() {
+        let mut ws = TestWorkspace::new();
+        ws.add_crate("core", "2026.3.7")
+            .add_crate("app", "0.0.0")
+            .add_dependency("app", "core", "=2026.3.7")
+            .set_config(CALVER_CONFIG)
+            .add_changeset(
+                &["cargo/core", "npm/core"],
+                Bump::Minor,
+                "Changed both APIs",
+            );
+        let root_manifest = ws.root.join("Cargo.toml");
+        fs::write(&root_manifest, "[workspace]\nmembers=[\"crates/*\"]\n[workspace.dependencies]\ncore={path=\"crates/core\",version=\"=2026.3.7\"}\n").unwrap();
+        fs::write(
+            ws.root.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let npm = ws.root.join("packages/core");
+        fs::create_dir_all(&npm).unwrap();
+        fs::write(
+            npm.join("package.json"),
+            r#"{"name":"core","version":"2026.3.2"}"#,
+        )
+        .unwrap();
+
+        ws.release_on(MARCH_31).unwrap();
+        ws.assert_dependency_version("app", "core", "=2026.3.8");
+        ws.assert_crate_version("core", "2026.3.8");
+        let root: toml::Value =
+            toml::from_str(&fs::read_to_string(root_manifest).unwrap()).unwrap();
+        assert_eq!(
+            root["workspace"]["dependencies"]["core"]["version"].as_str(),
+            Some("=2026.3.8")
+        );
+        let npm: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(npm.join("package.json")).unwrap()).unwrap();
+        assert_eq!(npm["version"], "2026.3.3");
     }
 
     #[test]
     fn calver_refuses_a_version_that_is_not_higher_before_any_write() {
         let mut ws = TestWorkspace::new();
         ws.add_crate("a", "2026.4.0")
-            .set_config(CALVER)
+            .set_config(CALVER_CONFIG)
             .add_changeset(&["a"], Bump::Patch, "Fixed a");
-        let before = ws.file_contents();
+        let files_before_release = ws.file_contents();
         let err = ws.release_on(MARCH_31).unwrap_err().to_string();
         assert!(
-            err.contains("cargo/a") && err.contains("2026.3.0") && err.contains("2026.4.0"),
+            err.contains("cargo/a")
+                && err.contains("2026.3.0")
+                && err.contains("2026.4.0")
+                && err.ends_with("Check the UTC date."),
             "{err}"
         );
-        assert_eq!(ws.file_contents(), before);
+        assert_eq!(ws.file_contents(), files_before_release);
     }
 
     #[test]
@@ -368,27 +417,28 @@ mod tests {
         let mut ws = TestWorkspace::new();
         ws.add_crate("a", "2026.3.7")
             .add_crate("b", "2026.3.0-alpha.1")
-            .set_config(FIXED_CALVER)
+            .set_config(CALVER_FIXED_GROUP_CONFIG)
             .add_changeset(&["a"], Bump::Patch, "Fixed a");
-        let before = ws.file_contents();
+        let files_before_release = ws.file_contents();
         let err = ws.release_on(MARCH_31).unwrap_err().to_string();
         assert!(
             err.contains("cargo/b")
                 && err.contains("2026.3.0-alpha.1")
-                && err.contains("joined this release"),
+                && err.contains("joined this release")
+                && err.contains("packages.calver_year_month"),
             "{err}"
         );
-        assert_eq!(ws.file_contents(), before);
+        assert_eq!(ws.file_contents(), files_before_release);
     }
 
     #[test]
     fn calver_ignored_member_does_not_set_the_version() {
-        for ignore in ["ignore = [\"b\"]", "ignore_unpublished = true"] {
+        for ignore_setting in ["ignore = [\"b\"]", "ignore_unpublished = true"] {
             let mut ws = TestWorkspace::new();
             ws.add_crate("a", "2026.3.7")
                 .add_crate("b", "2027.1.0")
                 .set_publishable("b", false)
-                .set_config(&format!("{FIXED_CALVER}{ignore}"))
+                .set_config(&format!("{CALVER_FIXED_GROUP_CONFIG}{ignore_setting}"))
                 .add_changeset(&["a"], Bump::Major, "Changed a");
             ws.release_on(MARCH_31).unwrap();
             ws.assert_crate_version("a", "2026.3.8");
@@ -404,12 +454,21 @@ mod tests {
             ws.add_crate("a", "2026.3.8")
                 .add_crate("b", "2026.3.8")
                 .add_crate("c", "2026.3.8")
+                .add_crate("d", "2026.3.8")
+                .add_crate("e", "2026.3.8")
+                .add_dependency("e", "b", "=2026.3.8")
                 .add_dependency("a", "c", "=2026.3.8")
-                .set_config(FIXED_CALVER)
+                .set_config(&format!(
+                    "{CALVER_CONFIG}fixed = [[\"a\", \"b\"], [\"d\", \"e\"]]"
+                ))
                 .add_changeset(&[target], bump, "Changed the API");
             ws.release_on("2026-04-01T00:00:00Z").unwrap();
             ws.assert_changelog_contains(
                 "b",
+                &format!("### {heading} changes\n\n- Bumped due to fixed dependency group policy"),
+            );
+            ws.assert_changelog_contains(
+                "d",
                 &format!("### {heading} changes\n\n- Bumped due to fixed dependency group policy"),
             );
             if target == "c" {
@@ -426,7 +485,9 @@ mod tests {
         let mut ws = TestWorkspace::new();
         ws.add_crate("a", "0.0.0")
             .add_crate("b", "0.0.0")
-            .set_config(&format!("{FIXED_CALVER}calver_year_month = \"2026.12\""))
+            .set_config(&format!(
+                "{CALVER_FIXED_GROUP_CONFIG}calver_year_month = \"2026.12\""
+            ))
             .add_changeset(&["a"], Bump::Minor, "Added an API");
         ws.release_on("2026-11-18T00:00:00Z").unwrap();
         for name in ["a", "b"] {
@@ -443,15 +504,17 @@ mod tests {
     fn calver_refuses_preserved_change_files_before_the_restore() {
         let mut ws = TestWorkspace::new();
         ws.add_crate("a", "0.0.0")
-            .set_config(CALVER)
-            .add_changeset(&["a"], Bump::Minor, "Pending")
+            .set_config(CALVER_CONFIG)
             .add_preserved_changeset(&["a"], Bump::Patch, "Preserved");
         assert!(!ws.root.join("Cargo.lock").exists());
-        let before = ws.file_contents();
+        let files_before_release = ws.file_contents();
         for release in [run_release, run_stabilize_release] {
             let err = release(&ws.root, false).unwrap_err().to_string();
-            assert!(err.contains(".sampo/prerelease"), "{err}");
-            assert_eq!(ws.file_contents(), before);
+            assert!(
+                err.contains(".sampo/prerelease") && err.contains("packages.calver_year_month"),
+                "{err}"
+            );
+            assert_eq!(ws.file_contents(), files_before_release);
         }
     }
 
@@ -2284,29 +2347,23 @@ tempfile = "3.0"
             path: PathBuf::from("/test/.sampo/changesets/test.md"),
         }];
 
-        // Simulate releases: pkg-a and pkg-c get fixed bump, pkg-b gets direct bump
-        let mut releases = BTreeMap::new();
-        releases.insert(
-            "cargo/pkg-a".to_string(),
-            ("1.0.0".to_string(), "1.1.0".to_string()),
-        );
-        releases.insert(
-            "cargo/pkg-b".to_string(),
-            ("1.0.0".to_string(), "1.1.0".to_string()),
-        );
-        releases.insert(
-            "cargo/pkg-c".to_string(),
-            ("1.0.0".to_string(), "1.1.0".to_string()),
-        );
-
-        let explanations = detect_all_dependency_explanations(
-            &changesets,
-            &ws,
-            &config,
-            &releases,
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        let releases = ws
+            .members
+            .iter()
+            .map(|pkg| ReleasedPackage {
+                identifier: pkg.identifier.clone(),
+                name: pkg.name.clone(),
+                old_version: pkg.version.clone(),
+                new_version: "1.1.0".into(),
+                bump: Bump::Minor,
+            })
+            .collect::<Vec<_>>();
+        let releases_by_id = releases
+            .iter()
+            .map(|pkg| (pkg.identifier.as_str(), pkg))
+            .collect();
+        let explanations =
+            detect_all_dependency_explanations(&changesets, &ws, &config, &releases_by_id).unwrap();
 
         // pkg-a should have dependency update message (depends on pkg-b)
         let pkg_a_messages = explanations.get("cargo/pkg-a").unwrap();
@@ -2350,14 +2407,8 @@ tempfile = "3.0"
         let changesets = vec![];
         let releases = BTreeMap::new();
 
-        let explanations = detect_all_dependency_explanations(
-            &changesets,
-            &ws,
-            &config,
-            &releases,
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        let explanations =
+            detect_all_dependency_explanations(&changesets, &ws, &config, &releases).unwrap();
         assert!(explanations.is_empty());
     }
 
@@ -2464,8 +2515,40 @@ tempfile = "3.0"
     }
 
     #[test]
-    fn releasing_one_workspace_inheriting_crate_moves_the_others_with_it() {
+    fn workspace_inherited_versions_rejects_conflicting_bumps() {
         let ws = inheriting_workspace(false);
+        ws.add_changeset(&["foo"], Bump::Minor, "Changed foo");
+        let before = ws.file_contents();
+        let preview = ws.run_release(true).unwrap_err().to_string();
+        assert!(
+            preview.contains("cargo/foo")
+                && preview.contains("cargo/bar")
+                && preview.contains("without releasing it")
+                && preview.contains("packages.fixed"),
+            "{preview}"
+        );
+        assert_eq!(ws.run_release(false).unwrap_err().to_string(), preview);
+        assert_eq!(ws.file_contents(), before);
+
+        ws.add_changeset(&["bar"], Bump::Major, "Changed bar");
+        fs::rename(
+            ws.root.join(".sampo/changesets"),
+            ws.root.join(".sampo/prerelease"),
+        )
+        .unwrap();
+        let before = ws.file_contents();
+        for release in [run_release, run_stabilize_release] {
+            let preview = release(&ws.root, true).unwrap_err().to_string();
+            assert!(preview.contains("different versions"), "{preview}");
+            assert_eq!(release(&ws.root, false).unwrap_err().to_string(), preview);
+            assert_eq!(ws.file_contents(), before);
+        }
+    }
+
+    #[test]
+    fn releasing_one_workspace_inheriting_crate_moves_ignored_inheritors_with_it() {
+        let ws = inheriting_workspace(false);
+        ws.set_config("[packages]\nignore = [\"cargo/bar\"]\n");
         ws.add_changeset(&["foo"], Bump::Minor, "Changed foo");
         let output = ws.run_release(false).unwrap();
         assert_eq!(released_versions(&output), [("cargo/foo", "1.1.0")]);
@@ -4887,17 +4970,24 @@ end
         // run_release only prints warnings, so capture them from the validator directly.
         let workspace = discover_workspace(root).unwrap();
         let config = Config::load(root).unwrap();
-        let releases: Vec<(String, String, String)> = [
-            ("maven/com.example/parent", "1.0.0", "1.1.0"),
-            ("maven/com.example/core", "1.0.0", "1.1.0"),
-            ("maven/com.example/app", "1.0.0", "1.1.0"),
-        ]
-        .into_iter()
-        .map(|(id, old, new)| (id.to_string(), old.to_string(), new.to_string()))
-        .collect();
-        let warnings =
-            crate::release::validate_dependency_constraints(&releases, &workspace, &config)
-                .unwrap();
+        let packages_by_id = workspace
+            .members
+            .iter()
+            .map(|pkg| (pkg.canonical_identifier(), pkg))
+            .collect();
+        let versions = workspace
+            .members
+            .iter()
+            .map(|pkg| (pkg.identifier.clone(), "1.1.0".to_string()))
+            .collect();
+        let warnings = crate::release::validate_dependency_constraints(
+            &versions,
+            &workspace,
+            &config,
+            &packages_by_id,
+            &[],
+        )
+        .unwrap();
         assert!(
             warnings
                 .iter()
