@@ -4,4 +4,4 @@ cargo/sampo: patch
 cargo/sampo-github-action: patch
 ---
 
-Fixed dependency pins and lockfile updates for packages that share a name across ecosystems. In Cargo workspaces, release previews and releases now refuse conflicting or unplanned changes to inherited versions before they write files.
+In Rust (Cargo) projects, fixed release previews and releases that would silently change an inherited version for a non-ignored crate outside the plan, including the workspace root. An npm-only release with `bump_dependents = "out-of-range"` no longer requires Cargo.
