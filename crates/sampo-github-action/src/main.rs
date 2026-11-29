@@ -9,10 +9,11 @@ use glob::glob;
 use sampo_core::errors::SampoError;
 use sampo_core::workspace::discover_workspace;
 use sampo_core::{
-    Config as SampoConfig, PublishExtraArgs, current_branch, header_matches_release_version,
+    Config as SampoConfig, PublishExtraArgs, ReleasedPackage, current_branch,
+    header_matches_release_version,
 };
 use semver::Version;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,10 +23,10 @@ use std::process::ExitCode;
 
 #[derive(Debug, Clone)]
 struct GitHubReleaseOptions {
-    /// Create GitHub releases for newly created tags during publish
-    create_github_release: bool,
+    /// Packages whose new tags get a GitHub release during publish
+    create_github_release: PackageFilter,
     /// Filter for which packages should have GitHub Discussions opened
-    open_discussion: DiscussionFilter,
+    open_discussion: PackageFilter,
     /// Preferred Discussions category slug (e.g., "announcements")
     discussion_category: Option<String>,
     /// Release asset patterns provided by the workflow (already-built artifacts)
@@ -35,7 +36,7 @@ struct GitHubReleaseOptions {
 impl GitHubReleaseOptions {
     fn from_config(config: &Config) -> Self {
         Self {
-            create_github_release: config.create_github_release,
+            create_github_release: config.create_github_release.clone(),
             open_discussion: config.open_discussion.clone(),
             discussion_category: config.discussion_category.clone(),
             asset_specs: parse_asset_specs(config.release_assets.as_deref()),
@@ -73,35 +74,26 @@ impl Mode {
     }
 }
 
-/// Filter for which packages should have GitHub Discussions opened.
-///
-/// Supports:
-/// - `All`: Open discussions for all packages (when input is "true")
-/// - `None`: Never open discussions (when input is "false" or empty)
-/// - `Packages`: Only open discussions for specific packages (comma-separated list)
+/// Packages selected by an input that takes `true`, `false`, or a package list, such as
+/// `create-github-release` and `open-discussion`.
 #[derive(Debug, Clone)]
-enum DiscussionFilter {
-    /// Open discussions for all released packages
+enum PackageFilter {
     All,
-    /// Never open discussions
     None,
-    /// Open discussions only for these specific package names
     Packages(Vec<String>),
 }
 
-impl DiscussionFilter {
-    /// Parse the INPUT_OPEN_DISCUSSION environment variable value.
-    ///
+impl PackageFilter {
     /// Accepts:
-    /// - "true" -> All
-    /// - "false" or empty -> None
+    /// - "true" or "1" -> All
+    /// - "false", "0" or empty -> None
     /// - "pkg1,pkg2,pkg3" -> Packages(["pkg1", "pkg2", "pkg3"])
     fn parse(input: &str) -> Self {
         let trimmed = input.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("false") {
-            DiscussionFilter::None
-        } else if trimmed.eq_ignore_ascii_case("true") {
-            DiscussionFilter::All
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            PackageFilter::None
+        } else if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            PackageFilter::All
         } else {
             let packages: Vec<String> = trimmed
                 .split(',')
@@ -109,19 +101,29 @@ impl DiscussionFilter {
                 .filter(|s| !s.is_empty())
                 .collect();
             if packages.is_empty() {
-                DiscussionFilter::None
+                PackageFilter::None
             } else {
-                DiscussionFilter::Packages(packages)
+                PackageFilter::Packages(packages)
             }
         }
     }
 
-    /// Check if a discussion should be opened for a given package name.
-    fn should_open_for(&self, package_name: &str) -> bool {
+    fn is_enabled(&self) -> bool {
+        !matches!(self, PackageFilter::None)
+    }
+
+    fn matches(&self, package_name: &str) -> bool {
         match self {
-            DiscussionFilter::All => true,
-            DiscussionFilter::None => false,
-            DiscussionFilter::Packages(packages) => packages.iter().any(|p| p == package_name),
+            PackageFilter::All => true,
+            PackageFilter::None => false,
+            PackageFilter::Packages(packages) => packages.iter().any(|p| p == package_name),
+        }
+    }
+
+    fn matches_tag(&self, tag: &str, config: Option<&SampoConfig>) -> bool {
+        match self {
+            PackageFilter::All => true,
+            _ => parse_tag_with_config(tag, config).is_some_and(|(name, _)| self.matches(&name)),
         }
     }
 }
@@ -184,11 +186,11 @@ struct Config {
     /// Title to use for the Stabilize PR (default: 'Release stable (<branch>)')
     stabilize_pr_title: Option<String>,
 
-    /// Create GitHub releases for newly created tags during publish
-    create_github_release: bool,
+    /// Packages whose new tags get a GitHub release during publish
+    create_github_release: PackageFilter,
 
     /// Filter for which packages should have GitHub Discussions opened
-    open_discussion: DiscussionFilter,
+    open_discussion: PackageFilter,
 
     /// Preferred Discussions category slug (e.g., "announcements")
     discussion_category: Option<String>,
@@ -270,12 +272,12 @@ impl Config {
             .filter(|v| !v.is_empty());
 
         let create_github_release = std::env::var("INPUT_CREATE_GITHUB_RELEASE")
-            .map(|v| v.eq_ignore_ascii_case("true") || v.trim() == "1")
-            .unwrap_or(false);
+            .map(|v| PackageFilter::parse(&v))
+            .unwrap_or(PackageFilter::None);
 
         let open_discussion = std::env::var("INPUT_OPEN_DISCUSSION")
-            .map(|v| DiscussionFilter::parse(&v))
-            .unwrap_or(DiscussionFilter::None);
+            .map(|v| PackageFilter::parse(&v))
+            .unwrap_or(PackageFilter::None);
 
         let discussion_category = std::env::var("INPUT_DISCUSSION_CATEGORY")
             .ok()
@@ -399,12 +401,12 @@ fn execute_operations(
     match config.mode {
         Mode::Auto => {
             let plan = sampo::capture_release_plan(workspace)?;
-            if plan.has_changes {
+            if !plan.is_empty() {
                 println!(
                     "Detected {} pending release package(s); preparing release PR.",
-                    plan.releases.len()
+                    plan.len()
                 );
-                let plan_requires_stabilize = plan_includes_prerelease(&plan.releases);
+                let plan_requires_stabilize = plan.iter().any(ReleasedPackage::is_prerelease);
                 let github_client = create_github_client()?;
                 let release_prepared = prepare_release_pr(
                     workspace,
@@ -448,7 +450,7 @@ fn execute_operations(
                     branch
                 );
                 let github_options = GitHubReleaseOptions::from_config(config);
-                let github_client = if github_options.create_github_release {
+                let github_client = if github_options.create_github_release.is_enabled() {
                     Some(create_github_client()?)
                 } else {
                     None
@@ -471,7 +473,7 @@ fn execute_operations(
         }
         Mode::Publish => {
             let github_options = GitHubReleaseOptions::from_config(config);
-            let github_client = if github_options.create_github_release {
+            let github_client = if github_options.create_github_release.is_enabled() {
                 Some(create_github_client()?)
             } else {
                 None
@@ -531,19 +533,19 @@ fn prepare_release_pr(
         None => sampo::capture_release_plan(workspace)?,
     };
 
-    if !plan.has_changes {
+    if plan.is_empty() {
         println!("No changesets detected. Skipping PR preparation.");
         return Ok(false);
     }
 
-    let releases = &plan.releases;
+    let releases = &plan;
 
     // Configuration
     let base_branch = config
         .base_branch
         .clone()
         .unwrap_or_else(|| branch.to_string());
-    let is_prerelease = plan_includes_prerelease(releases);
+    let is_prerelease = releases.iter().any(ReleasedPackage::is_prerelease);
     let pr_branch = config
         .pr_branch
         .clone()
@@ -658,7 +660,7 @@ fn prepare_stabilize_pr(
     )?;
 
     let plan = sampo::capture_stabilize_plan(workspace)?;
-    if !plan.has_changes {
+    if plan.is_empty() {
         println!("No stable release changes detected. Skipping stabilize PR.");
         git::git(
             &["reset", "--hard", &format!("origin/{}", base_branch)],
@@ -669,7 +671,7 @@ fn prepare_stabilize_pr(
     }
 
     let pr_body = {
-        let body = sampo::build_release_pr_body(workspace, &plan.releases, repo_config, true)?;
+        let body = sampo::build_release_pr_body(workspace, &plan, repo_config, true)?;
         if body.trim().is_empty() {
             println!("No applicable package changes for stabilize PR body. Skipping PR creation.",);
             git::git(
@@ -714,7 +716,7 @@ fn prepare_stabilize_pr(
 
     println!(
         "Prepared stabilize PR with {} pending package(s).",
-        plan.releases.len()
+        plan.len()
     );
 
     Ok(true)
@@ -722,14 +724,6 @@ fn prepare_stabilize_pr(
 
 fn sanitized_branch_name(branch: &str) -> String {
     branch.replace('/', "-")
-}
-
-fn plan_includes_prerelease(releases: &BTreeMap<String, (String, String, String)>) -> bool {
-    releases.values().any(|(_, _, new_version)| {
-        Version::parse(new_version)
-            .map(|version| !version.pre.is_empty())
-            .unwrap_or(false)
-    })
 }
 
 fn collect_prerelease_packages(workspace: &Path) -> Result<Vec<String>> {
@@ -855,6 +849,12 @@ fn push_tags_and_create_releases(
     published: &mut bool,
 ) -> Vec<String> {
     let mut failures = Vec::new();
+    let config = SampoConfig::load(workspace).ok();
+    let gets_release = |tag: &String| {
+        github_options
+            .create_github_release
+            .matches_tag(tag, config.as_ref())
+    };
 
     if dry_run {
         if !new_tags.is_empty() {
@@ -865,12 +865,14 @@ fn push_tags_and_create_releases(
             for tag in new_tags {
                 println!("  - {}", tag);
             }
-            if github_options.create_github_release {
+            let release_tags: Vec<&String> =
+                new_tags.iter().filter(|tag| gets_release(tag)).collect();
+            if !release_tags.is_empty() {
                 println!(
                     "Would create {} GitHub releases (skipped in dry-run mode)",
-                    new_tags.len()
+                    release_tags.len()
                 );
-                for tag in new_tags {
+                for tag in release_tags {
                     println!("  - {}", tag);
                 }
             }
@@ -890,11 +892,11 @@ fn push_tags_and_create_releases(
     }
     *published |= !release_tags.is_empty();
 
-    let Some(client) = github_client.filter(|_| github_options.create_github_release) else {
+    let Some(client) = github_client.filter(|_| github_options.create_github_release.is_enabled())
+    else {
         return failures;
     };
 
-    let config = SampoConfig::load(workspace).ok();
     match git::tags_at_head(workspace) {
         Ok(tags) => {
             let earlier_tags = tags.into_iter().filter(|tag| {
@@ -904,6 +906,7 @@ fn push_tags_and_create_releases(
         }
         Err(e) => failures.push(format!("tags at HEAD: {}", e)),
     }
+    release_tags.retain(gets_release);
 
     for tag in &release_tags {
         println!("Creating GitHub release for {}", tag);
@@ -931,38 +934,63 @@ fn create_github_release_for_tag(
         None => format!("Automated release for tag {}", tag),
     };
 
-    let release = github_client.create_release(
-        tag,
-        &body,
-        tag_is_prerelease_with_config(tag, config.as_ref()),
-    )?;
-    *published |= release.created;
+    let prerelease = tag_is_prerelease_with_config(tag, config.as_ref());
+    let assets = resolve_release_assets(workspace, tag, &github_options.asset_specs)?;
+    if assets.is_empty() && !github_options.asset_specs.is_empty() {
+        eprintln!(
+            "Warning: No release assets matched the configured patterns for {}.",
+            tag
+        );
+    }
 
-    let mut failed_assets = Vec::new();
-    if !release.upload_url.is_empty() {
-        let assets = resolve_release_assets(workspace, tag, &github_options.asset_specs)?;
-        if assets.is_empty() && !github_options.asset_specs.is_empty() {
-            eprintln!(
-                "Warning: No release assets matched the configured patterns for {}.",
-                tag
-            );
-        }
-        for asset in assets {
-            if release
-                .assets
+    let published_now = if assets.is_empty() {
+        github_client
+            .create_release(tag, &body, prerelease, false)?
+            .created
+    } else {
+        // A published release takes no more assets once immutable releases are on, so a
+        // release with assets stays a draft until they are all uploaded.
+        let release = match github_client.find_release(tag)? {
+            Some(release) => release,
+            None => github_client.create_release(tag, &body, prerelease, true)?,
+        };
+        let missing: Vec<ResolvedAsset> = assets
+            .into_iter()
+            .filter(|asset| {
+                let uploaded = release
+                    .assets
+                    .iter()
+                    .any(|a| a.name == asset.asset_name && a.state == "uploaded");
+                if uploaded {
+                    println!("Release asset '{}' is already uploaded", asset.asset_name);
+                }
+                !uploaded
+            })
+            .collect();
+
+        if !release.draft && release.immutable && !missing.is_empty() {
+            let names: Vec<String> = missing
                 .iter()
-                .any(|a| a.name == asset.asset_name && a.state == "uploaded")
-            {
-                println!("Release asset '{}' is already uploaded", asset.asset_name);
-                continue;
-            }
+                .map(|asset| format!("'{}'", asset.asset_name))
+                .collect();
+            return Err(ActionError::SampoCommandFailed {
+                operation: "github-release".to_string(),
+                message: format!(
+                    "the release is published and immutable, so it takes no more assets ({}); only a new version can carry them",
+                    names.join(", ")
+                ),
+            });
+        }
+
+        let mut failed_assets = Vec::new();
+        for asset in &missing {
             match github_client.upload_release_asset(
                 &release.upload_url,
                 &asset.path,
                 &asset.asset_name,
             ) {
                 Ok(()) => {
-                    *published = true;
+                    *published |= !release.draft;
                     println!(
                         "Uploaded release asset '{}' from {}",
                         asset.asset_name,
@@ -972,14 +1000,24 @@ fn create_github_release_for_tag(
                 Err(e) => failed_assets.push(format!("'{}' ({})", asset.asset_name, e)),
             }
         }
-    }
+        if !failed_assets.is_empty() {
+            return Err(ActionError::SampoCommandFailed {
+                operation: "release-asset-upload".to_string(),
+                message: format!("failed to upload {}", failed_assets.join(", ")),
+            });
+        }
+
+        if release.draft {
+            github_client.publish_release(&release)?;
+        }
+        release.draft
+    };
+    *published |= published_now;
 
     // Optionally open a Discussion for this release (based on filter)
-    if release.created
+    if published_now
         && let Some((package_name, _version)) = parse_tag_with_config(tag, config.as_ref())
-        && github_options
-            .open_discussion
-            .should_open_for(&package_name)
+        && github_options.open_discussion.matches(&package_name)
         && let Err(e) = github_client.create_discussion(
             tag,
             &body,
@@ -989,14 +1027,7 @@ fn create_github_release_for_tag(
         eprintln!("Warning: Failed to create discussion for {}: {}", tag, e);
     }
 
-    if failed_assets.is_empty() {
-        Ok(())
-    } else {
-        Err(ActionError::SampoCommandFailed {
-            operation: "release-asset-upload".to_string(),
-            message: format!("failed to upload {}", failed_assets.join(", ")),
-        })
-    }
+    Ok(())
 }
 
 /// Build a release body by extracting the matching section from the crate's CHANGELOG.md
@@ -1381,8 +1412,8 @@ mod tests {
             pr_title: None,
             stabilize_pr_branch: None,
             stabilize_pr_title: None,
-            create_github_release: false,
-            open_discussion: DiscussionFilter::None,
+            create_github_release: PackageFilter::None,
+            open_discussion: PackageFilter::None,
             discussion_category: None,
             release_assets: None,
         };
@@ -1794,58 +1825,40 @@ mod tests {
     }
 
     #[test]
-    fn test_discussion_filter_parsing() {
-        // "false" or empty -> None
-        assert!(matches!(
-            DiscussionFilter::parse("false"),
-            DiscussionFilter::None
-        ));
-        assert!(matches!(
-            DiscussionFilter::parse("FALSE"),
-            DiscussionFilter::None
-        ));
-        assert!(matches!(
-            DiscussionFilter::parse(""),
-            DiscussionFilter::None
-        ));
-        assert!(matches!(
-            DiscussionFilter::parse("  "),
-            DiscussionFilter::None
-        ));
+    fn test_package_filter_parsing() {
+        // "false", "0" or empty -> None
+        assert!(matches!(PackageFilter::parse("0"), PackageFilter::None));
+        assert!(matches!(PackageFilter::parse(" , "), PackageFilter::None));
+        assert!(matches!(PackageFilter::parse("false"), PackageFilter::None));
+        assert!(matches!(PackageFilter::parse("FALSE"), PackageFilter::None));
+        assert!(matches!(PackageFilter::parse(""), PackageFilter::None));
+        assert!(matches!(PackageFilter::parse("  "), PackageFilter::None));
 
-        // "true" -> All
-        assert!(matches!(
-            DiscussionFilter::parse("true"),
-            DiscussionFilter::All
-        ));
-        assert!(matches!(
-            DiscussionFilter::parse("TRUE"),
-            DiscussionFilter::All
-        ));
-        assert!(matches!(
-            DiscussionFilter::parse("True"),
-            DiscussionFilter::All
-        ));
+        // "true" or "1" -> All
+        assert!(matches!(PackageFilter::parse(" 1 "), PackageFilter::All));
+        assert!(matches!(PackageFilter::parse("true"), PackageFilter::All));
+        assert!(matches!(PackageFilter::parse("TRUE"), PackageFilter::All));
+        assert!(matches!(PackageFilter::parse("True"), PackageFilter::All));
 
         // Package list
-        match DiscussionFilter::parse("sampo,sampo-github-action") {
-            DiscussionFilter::Packages(pkgs) => {
+        match PackageFilter::parse("sampo,sampo-github-action") {
+            PackageFilter::Packages(pkgs) => {
                 assert_eq!(pkgs, vec!["sampo", "sampo-github-action"]);
             }
             _ => panic!("Expected Packages variant"),
         }
 
         // Package list with whitespace
-        match DiscussionFilter::parse("  pkg-a , pkg-b  , pkg-c  ") {
-            DiscussionFilter::Packages(pkgs) => {
+        match PackageFilter::parse("  pkg-a , pkg-b  , pkg-c  ") {
+            PackageFilter::Packages(pkgs) => {
                 assert_eq!(pkgs, vec!["pkg-a", "pkg-b", "pkg-c"]);
             }
             _ => panic!("Expected Packages variant"),
         }
 
         // Single package
-        match DiscussionFilter::parse("my-crate") {
-            DiscussionFilter::Packages(pkgs) => {
+        match PackageFilter::parse("my-crate") {
+            PackageFilter::Packages(pkgs) => {
                 assert_eq!(pkgs, vec!["my-crate"]);
             }
             _ => panic!("Expected Packages variant"),
@@ -1853,25 +1866,26 @@ mod tests {
     }
 
     #[test]
-    fn test_discussion_filter_should_open_for() {
-        // All opens for any package
-        let all = DiscussionFilter::All;
-        assert!(all.should_open_for("sampo"));
-        assert!(all.should_open_for("any-package"));
+    fn test_package_filter_matches() {
+        let all = PackageFilter::All;
+        assert!(all.matches("sampo"));
+        assert!(all.matches("any-package"));
 
-        // None never opens
-        let none = DiscussionFilter::None;
-        assert!(!none.should_open_for("sampo"));
-        assert!(!none.should_open_for("any-package"));
+        let none = PackageFilter::None;
+        assert!(!none.matches("sampo"));
+        assert!(!none.matches("any-package"));
 
-        // Packages only opens for listed packages
-        let packages = DiscussionFilter::Packages(vec![
-            "sampo".to_string(),
-            "sampo-github-action".to_string(),
-        ]);
-        assert!(packages.should_open_for("sampo"));
-        assert!(packages.should_open_for("sampo-github-action"));
-        assert!(!packages.should_open_for("sampo-core"));
-        assert!(!packages.should_open_for("sampo-github-bot"));
+        let packages =
+            PackageFilter::Packages(vec!["sampo".to_string(), "sampo-github-action".to_string()]);
+        assert!(packages.matches("sampo"));
+        assert!(packages.matches("sampo-github-action"));
+        assert!(!packages.matches("sampo-core"));
+        assert!(!packages.matches("sampo-github-bot"));
+
+        assert!(packages.matches_tag("sampo-v0.4.0", None));
+        assert!(!packages.matches_tag("sampo-core-v0.4.0", None));
+        assert!(!packages.matches_tag("not a tag", None));
+        assert!(all.matches_tag("not a tag", None));
+        assert!(!none.matches_tag("sampo-v0.4.0", None));
     }
 }
