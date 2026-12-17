@@ -587,6 +587,15 @@ mod tests {
             ),
             ("b", ""),
             ("c", ""),
+            ("d", ""),
+            (
+                "e",
+                "\n[dependencies]\nb = { path=\"../b\", version=\"=2026.3.8\" }\n",
+            ),
+            (
+                "f",
+                "\n[dependencies]\nc = { path=\"../c\", version=\"=2026.3.8\" }\n",
+            ),
         ] {
             let dir = root.join("crates").join(name);
             fs::create_dir_all(dir.join("src")).unwrap();
@@ -624,8 +633,10 @@ mod tests {
         assert!(body.contains("Updated dependencies: c@2027.0.0"));
 
         let body = body_for(
-            "fixed = [[\"a\", \"b\"]]\nversioning = \"calver\"\ncalver_year_month = \"2026.4\"",
+            "fixed = [[\"a\", \"b\"], [\"d\", \"e\"]]\nversioning = \"calver\"\ncalver_year_month = \"2026.4\"",
         );
+        assert!(body.contains("## f 2026.3.8 -> 2026.4.0\n\n### Patch changes\n\n- Updated dependencies: c@2026.4.0"), "{body}");
+        assert!(body.contains("## d 2026.3.8 -> 2026.4.0\n\n### Patch changes\n\n- Bumped due to fixed dependency group policy"), "{body}");
         assert!(body.contains("## b 2026.3.8 -> 2026.4.0\n\n### Patch changes\n\n- Bumped due to fixed dependency group policy"), "{body}");
         assert!(body.contains("## a 2026.3.8 -> 2026.4.0\n\n### Patch changes\n\n- Updated dependencies: c@2026.4.0"), "{body}");
     }

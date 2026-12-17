@@ -455,8 +455,13 @@ mod tests {
             ws.add_crate("a", "2026.3.8")
                 .add_crate("b", "2026.3.8")
                 .add_crate("c", "2026.3.8")
+                .add_crate("d", "2026.3.8")
+                .add_crate("e", "2026.3.8")
+                .add_dependency("e", "b", "=2026.3.8")
                 .add_dependency("a", "c", "=2026.3.8")
-                .set_config(CALVER_FIXED_GROUP_CONFIG)
+                .set_config(&format!(
+                    "{CALVER_CONFIG}fixed = [[\"a\", \"b\"], [\"d\", \"e\"]]"
+                ))
                 .add_changeset(&[target], Bump::Major, "Changed the API");
             ws.release_on("2026-04-01T00:00:00Z").unwrap();
             ws.assert_changelog_contains(
@@ -464,6 +469,10 @@ mod tests {
                 &format!(
                     "### {group_heading} changes\n\n- Bumped due to fixed dependency group policy"
                 ),
+            );
+            ws.assert_changelog_contains(
+                "d",
+                "### Patch changes\n\n- Bumped due to fixed dependency group policy",
             );
             if target == "c" {
                 ws.assert_changelog_contains(

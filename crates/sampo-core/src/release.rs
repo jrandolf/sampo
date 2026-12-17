@@ -575,8 +575,16 @@ pub fn detect_fixed_dependency_policy_packages(
                     && (packages_with_changesets.contains(member_id)
                         || packages_affected_by_cascade.contains(member_id))
             });
+            // The dependents of a group can release another group. Its members without a
+            // released dependency join only through that group.
+            let has_released_dependency =
+                workspace.find_by_identifier(pkg_name).is_some_and(|info| {
+                    info.internal_deps
+                        .union(&info.internal_dev_deps)
+                        .any(|dep| bumped_packages.contains(dep))
+                });
 
-            if !has_affected_group_member {
+            if !has_affected_group_member && has_released_dependency {
                 continue;
             }
 
